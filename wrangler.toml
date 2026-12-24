@@ -1,0 +1,10 @@
+name = "obsidian-r2-web"
+pages_build_output_dir = "dist"
+compatibility_date = "2025-01-01"
+
+[vars]
+VAULT_PREFIX = ""
+
+[[r2_buckets]]
+binding = "VAULT_BUCKET"
+bucket_name = "your-vault-bucket"

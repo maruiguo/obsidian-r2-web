@@ -1,0 +1,6 @@
+# 仅供本地开发：复制为 .dev.vars 后使用。切勿在生产环境设置 ALLOW_UNAUTHENTICATED。
+ALLOW_UNAUTHENTICATED=1
+VAULT_PREFIX=
+# 生产环境（在 Cloudflare Pages 项目设置里填，不要写进仓库）：
+# ACCESS_TEAM_DOMAIN=your-team.cloudflareaccess.com
+# ACCESS_AUD=your-access-application-aud-tag
