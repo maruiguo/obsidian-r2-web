@@ -35,8 +35,8 @@ export default defineConfig({
     VitePWA({
       registerType: "autoUpdate",
       manifest: {
-        name: "Vault",
-        short_name: "Vault",
+        name: "我的笔记",
+        short_name: "我的笔记",
         description: "个人 Obsidian 仓库网页编辑器",
         display: "standalone",
         start_url: "/",

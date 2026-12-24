@@ -172,7 +172,7 @@ const sidebar = el("aside"); sidebar.id = "sidebar";
 const sideHead = el("div", "side-head");
 const sideTitle = el("div", "side-title");
 const logo = el("span", "logo");
-logo.innerHTML = icon("gem", 19) + "<span>Vault</span>";
+logo.innerHTML = icon("gem", 19) + "<span>我的笔记</span>";
 const themeBtn = iconBtn("monitor", "切换主题");
 themeBtn.addEventListener("click", () => {
   themePref = themePref === "system" ? "light" : themePref === "light" ? "dark" : "system";
@@ -241,7 +241,8 @@ const trashList = el("div"); trashList.id = "trash-list";
 trashPanel.append(trashHead, trashList);
 
 sideHead.append(sideTitle, sideTabs);
-sidebar.append(sideHead, filePanel, searchPanel, tagsPanel, trashPanel);
+const sideFooter = el("div"); sideFooter.id = "side-footer";
+sidebar.append(sideHead, filePanel, searchPanel, tagsPanel, trashPanel, sideFooter);
 
 type SidePanelName = "files" | "search" | "tags" | "trash";
 function showSidePanel(which: SidePanelName): void {
@@ -844,7 +845,8 @@ function persistTabs(): void {
 
 function renderTabs(): void {
   tabbar.replaceChildren();
-  tabbar.classList.toggle("show", tabs.length > 0);
+  // Single open note: no tab bar needed, keep the editor area clean.
+  tabbar.classList.toggle("show", tabs.length > 1);
   for (const tab of tabs) {
     const node = el("div", "tab");
     if (tab.path === activePath) node.classList.add("active");
@@ -1243,6 +1245,8 @@ function sortedChildren(node: TreeNode): TreeNode[] {
 }
 
 function renderTree(): void {
+  const mdCount = tree.files.filter((f) => /\.md$/i.test(f.path)).length;
+  sideFooter.textContent = `共 ${mdCount} 个 .md 文件`;
   const filter = searchInput.value.trim().toLowerCase();
   treeEl.replaceChildren();
   const root = buildTree();
@@ -1636,6 +1640,9 @@ outlineCloseBtn.addEventListener("click", () => {
 interface QuickItem { path: string; name: string; dir: string; nameIndices: number[] }
 let quickItems: QuickItem[] = [];
 let quickIndex = 0;
+// After arrow-key navigation, ignore hover until the mouse actually moves,
+// otherwise re-rendering rows under a stationary cursor snaps selection back.
+let quickKeyboardNav = false;
 
 function quickCandidates(query: string): QuickItem[] {
   const textFiles = tree.files.filter((f) => TEXT_RE.test(f.path));
@@ -1676,9 +1683,18 @@ function renderQuickResults(): void {
       row.append(badge);
     }
     row.addEventListener("mouseenter", () => {
+      // Update selection in place only. A full re-render here replaces the
+      // row under the stationary cursor, which fires mouseenter again on
+      // the new node — an endless re-render loop that swallows clicks and
+      // resets keyboard navigation.
+      if (quickKeyboardNav || quickIndex === index) return;
       quickIndex = index;
-      renderQuickResults();
+      quickResults.querySelectorAll(".quick-row").forEach((r, i) => {
+        r.classList.toggle("selected", i === index);
+      });
     });
+    // Keep focus in the search input so arrow keys keep working.
+    row.addEventListener("mousedown", (e) => e.preventDefault());
     row.addEventListener("click", (e) => {
       void chooseQuickItem(item, e.ctrlKey || e.metaKey);
     });
@@ -1710,6 +1726,7 @@ quickBtn.addEventListener("click", openQuickSwitcher);
 quickOverlay.addEventListener("mousedown", (e) => {
   if (e.target === quickOverlay) closeQuickSwitcher();
 });
+quickOverlay.addEventListener("mousemove", () => { quickKeyboardNav = false; });
 quickInput.addEventListener("input", () => {
   quickItems = quickCandidates(quickInput.value);
   quickIndex = 0;
@@ -1718,6 +1735,7 @@ quickInput.addEventListener("input", () => {
 quickInput.addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
+    quickKeyboardNav = true;
     if (!quickItems.length) return;
     quickIndex = (quickIndex + (e.key === "ArrowDown" ? 1 : -1) + quickItems.length) % quickItems.length;
     renderQuickResults();
