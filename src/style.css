@@ -143,6 +143,7 @@ button:focus-visible, input:focus-visible {
   padding: 5px 10px;
   cursor: pointer;
   font-size: 13px;
+  white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease;
 }
 .seg-btn:hover { color: var(--text); }
@@ -523,7 +524,8 @@ button.btn-small { padding: 3px 9px; font-size: 12.5px; }
 button.danger-btn { color: var(--danger); }
 button.danger-btn:hover { background: rgba(214, 69, 69, 0.1); }
 .side-panel .segmented, .segmented .seg-btn { min-width: 0; }
-#sidebar .seg-btn { padding: 5px 4px; font-size: 12.5px; gap: 3px; }
+#sidebar .seg-btn { padding: 5px 2px; font-size: 12px; gap: 2px; }
+#sidebar .seg-btn .icon { width: 14px; height: 14px; }
 
 /* ---------- tags panel ---------- */
 #tags-list, #trash-list {
