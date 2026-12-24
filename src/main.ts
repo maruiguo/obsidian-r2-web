@@ -1,7 +1,8 @@
 import Vditor from "vditor";
 import "vditor/dist/index.css";
 import { registerSW } from "virtual:pwa-register";
-import { ImageRewriter } from "./rewrite";
+import { VaultRewriter, isImageName } from "./rewrite";
+import { icon, type IconName } from "./icons";
 import "./style.css";
 
 registerSW({ immediate: true });
@@ -10,6 +11,15 @@ registerSW({ immediate: true });
 interface TreeFile { path: string; size: number; uploaded: string }
 interface TreeData { files: TreeFile[]; folders: string[] }
 interface FileData { path: string; content: string; etag: string; uploaded: string }
+interface SearchMatch { line: number; text: string }
+interface SearchData {
+  query: string;
+  results: { path: string; matches: SearchMatch[] }[];
+  scanned: number;
+  skippedLarge: number;
+  totalFiles: number;
+  truncated: boolean;
+}
 
 class ApiError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -26,6 +36,11 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 const TEXT_RE = /\.(md|markdown|txt)$/i;
+const basename = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+const dirname = (path: string) => {
+  const i = path.lastIndexOf("/");
+  return i >= 0 ? path.slice(0, i) : "";
+};
 
 // ---------------------------------------------------------------- dom helpers
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -37,17 +52,69 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+function iconBtn(name: IconName, title: string, className = "icon-btn"): HTMLButtonElement {
+  const btn = el("button", className);
+  btn.innerHTML = icon(name, 17);
+  btn.title = title;
+  btn.setAttribute("aria-label", title);
+  return btn;
+}
+
+function textBtn(name: IconName | null, label: string, className = "btn"): HTMLButtonElement {
+  const btn = el("button", className);
+  btn.innerHTML = (name ? icon(name, 15) : "") + `<span></span>`;
+  btn.querySelector("span")!.textContent = label;
+  return btn;
+}
+
 // ---------------------------------------------------------------- state
+type Mode = "ir" | "sv";
+
+interface Tab {
+  path: string;
+  etag: string | null;
+  /** Editor-form markdown (image/wikilink rewrites applied). */
+  content: string;
+  /** Vault-form markdown as last saved/loaded, for dirty comparison. */
+  savedVault: string;
+  dirty: boolean;
+  mode: Mode;
+  scrollTop: number;
+  conflict: boolean;
+  saveError: string | null;
+  saving: boolean;
+  saveQueued: boolean;
+  draftChecked: boolean;
+  uploadedAt: string;
+}
+
 let tree: TreeData = { files: [], folders: [] };
-let rewriter = new ImageRewriter([]);
-let currentPath: string | null = null;
-let currentEtag: string | null = null;
-let dirty = false;
-let saving = false;
-let saveQueued = false;
-let saveTimer: number | undefined;
+const rewriter = new VaultRewriter([]);
+const tabs: Tab[] = [];
+let activePath: string | null = null;
 let editorReady = false;
-const collapsed = new Set<string>();
+const saveTimers = new Map<string, number>();
+
+const activeTab = (): Tab | undefined => tabs.find((t) => t.path === activePath);
+const tabOf = (path: string): Tab | undefined => tabs.find((t) => t.path === path);
+
+// Expanded folders: default all collapsed; persisted once the user expands.
+const expanded = new Set<string>(
+  (() => {
+    try {
+      const raw = localStorage.getItem("vault-expanded");
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch { return []; }
+  })(),
+);
+function persistExpanded(): void {
+  try { localStorage.setItem("vault-expanded", JSON.stringify([...expanded])); } catch { /* quota */ }
+}
+function expandAncestors(path: string): void {
+  const parts = path.split("/");
+  for (let i = 1; i < parts.length; i++) expanded.add(parts.slice(0, i).join("/"));
+  persistExpanded();
+}
 
 // ---------------------------------------------------------------- theme
 type ThemePref = "system" | "light" | "dark";
@@ -60,11 +127,27 @@ function effectiveTheme(): "light" | "dark" {
 function applyTheme(): void {
   const theme = effectiveTheme();
   document.documentElement.dataset.theme = theme;
+  themeBtn.innerHTML = icon(
+    themePref === "system" ? "monitor" : themePref === "dark" ? "moon" : "sun", 17,
+  );
+  themeBtn.title =
+    themePref === "system" ? "主题：跟随系统（点击切换）"
+    : themePref === "dark" ? "主题：深色（点击切换）" : "主题：浅色（点击切换）";
   if (editorReady) {
     if (theme === "dark") vditor.setTheme("dark", "dark", "native");
     else vditor.setTheme("classic", "light", "github");
+    // Already-rendered Mermaid diagrams keep the old theme; re-render the
+    // active note if it contains one (content/scroll preserved).
+    const tab = activeTab();
+    if (tab && tab.mode === "ir" && /```mermaid/.test(tab.content)) {
+      const scroll = editorScrollEl()?.scrollTop ?? 0;
+      vditor.setValue(vditor.getValue());
+      requestAnimationFrame(() => {
+        const scroller = editorScrollEl();
+        if (scroller) scroller.scrollTop = scroll;
+      });
+    }
   }
-  themeBtn.textContent = themePref === "system" ? "◐ 跟随系统" : themePref === "dark" ? "☾ 深色" : "☀ 浅色";
 }
 systemDark.addEventListener("change", applyTheme);
 
@@ -74,56 +157,129 @@ const app = document.getElementById("app")!;
 const sidebar = el("aside"); sidebar.id = "sidebar";
 const sideHead = el("div", "side-head");
 const sideTitle = el("div", "side-title");
-sideTitle.append(el("span", undefined, "Vault"));
-const themeBtn = el("button", "btn");
-themeBtn.title = "切换主题（跟随系统 / 浅色 / 深色）";
+const logo = el("span", "logo");
+logo.innerHTML = icon("gem", 19) + "<span>Vault</span>";
+const themeBtn = iconBtn("monitor", "切换主题");
 themeBtn.addEventListener("click", () => {
   themePref = themePref === "system" ? "light" : themePref === "light" ? "dark" : "system";
   localStorage.setItem("vault-theme", themePref);
   applyTheme();
 });
-sideTitle.append(themeBtn);
-const searchInput = el("input"); searchInput.id = "search";
+sideTitle.append(logo, themeBtn);
+
+const sideTabs = el("div", "segmented");
+const filesTabBtn = textBtn("list-tree", "文件", "seg-btn active");
+const searchTabBtn = textBtn("text-search", "搜索", "seg-btn");
+filesTabBtn.title = "文件树";
+searchTabBtn.title = "全文搜索（Ctrl+Shift+F）";
+sideTabs.append(filesTabBtn, searchTabBtn);
+
+// --- file panel
+const filePanel = el("div", "side-panel");
+const filterWrap = el("div", "input-wrap");
+filterWrap.innerHTML = icon("search", 15);
+const searchInput = el("input");
 searchInput.placeholder = "按文件名过滤…";
 searchInput.addEventListener("input", renderTree);
+filterWrap.append(searchInput);
 const sideActions = el("div", "side-actions");
-const newNoteBtn = el("button", "btn", "＋ 笔记");
-const newFolderBtn = el("button", "btn", "＋ 文件夹");
-const refreshBtn = el("button", "btn", "刷新");
-sideActions.append(newNoteBtn, newFolderBtn, refreshBtn);
-sideHead.append(sideTitle, searchInput, sideActions);
+const newNoteBtn = iconBtn("file-plus", "新建笔记");
+const newFolderBtn = iconBtn("folder-plus", "新建文件夹");
+const uploadBtn = iconBtn("image-up", "上传图片到 assets/（也可直接粘贴/拖拽到编辑区）");
+const collapseBtn = iconBtn("collapse-all", "全部折叠 / 全部展开");
+const refreshBtn = iconBtn("refresh", "刷新文件树");
+sideActions.append(newNoteBtn, newFolderBtn, uploadBtn, collapseBtn, refreshBtn);
 const treeEl = el("div"); treeEl.id = "tree";
-sidebar.append(sideHead, treeEl);
+filePanel.append(filterWrap, sideActions, treeEl);
+
+// --- search panel
+const searchPanel = el("div", "side-panel hidden");
+const fullSearchWrap = el("div", "input-wrap");
+fullSearchWrap.innerHTML = icon("text-search", 15);
+const fullSearchInput = el("input");
+fullSearchInput.placeholder = "全文搜索关键词…";
+fullSearchWrap.append(fullSearchInput);
+const searchStatus = el("div", "search-status", "输入关键词搜索全部笔记正文");
+const searchResults = el("div"); searchResults.id = "search-results";
+searchPanel.append(fullSearchWrap, searchStatus, searchResults);
+
+sideHead.append(sideTitle, sideTabs);
+sidebar.append(sideHead, filePanel, searchPanel);
+
+function showSidePanel(which: "files" | "search"): void {
+  filesTabBtn.classList.toggle("active", which === "files");
+  searchTabBtn.classList.toggle("active", which === "search");
+  filePanel.classList.toggle("hidden", which !== "files");
+  searchPanel.classList.toggle("hidden", which !== "search");
+  if (which === "search") fullSearchInput.focus();
+}
+filesTabBtn.addEventListener("click", () => showSidePanel("files"));
+searchTabBtn.addEventListener("click", () => showSidePanel("search"));
 
 const overlay = el("div"); overlay.id = "overlay";
 overlay.addEventListener("click", closeDrawer);
 
 const main = el("div"); main.id = "main";
 const topbar = el("div"); topbar.id = "topbar";
-const drawerBtn = el("button", "btn"); drawerBtn.id = "drawer-btn"; drawerBtn.textContent = "☰";
-drawerBtn.addEventListener("click", () => { sidebar.classList.add("open"); overlay.classList.add("show"); });
-const currentPathEl = el("div"); currentPathEl.id = "current-path"; currentPathEl.textContent = "未打开笔记";
+const drawerBtn = iconBtn("panel-left", "打开文件列表");
+drawerBtn.id = "drawer-btn";
+drawerBtn.addEventListener("click", () => {
+  sidebar.classList.add("open");
+  overlay.classList.add("show");
+});
+const currentPathEl = el("div"); currentPathEl.id = "current-path";
+currentPathEl.textContent = "未打开笔记";
 const saveStateEl = el("div"); saveStateEl.id = "save-state";
-const renameBtn = el("button", "btn hide-mobile", "重命名");
-const deleteBtn = el("button", "btn hide-mobile", "删除");
-renameBtn.disabled = deleteBtn.disabled = true;
-topbar.append(drawerBtn, currentPathEl, saveStateEl, renameBtn, deleteBtn);
 
+const modeSwitch = el("div", "segmented mode-switch");
+const irBtn = textBtn("book-open", "渲染", "seg-btn active");
+irBtn.title = "即时渲染模式（IR）";
+const svBtn = textBtn("code", "源码", "seg-btn");
+svBtn.title = "源码模式（SV）";
+modeSwitch.append(irBtn, svBtn);
+
+let toolbarShown = localStorage.getItem("vault-toolbar") === "1";
+const toolbarBtn = iconBtn("sliders", "显示/隐藏编辑器工具栏");
+function applyToolbarVisibility(): void {
+  document.body.classList.toggle("toolbar-shown", toolbarShown);
+  toolbarBtn.classList.toggle("toggled", toolbarShown);
+  localStorage.setItem("vault-toolbar", toolbarShown ? "1" : "0");
+}
+toolbarBtn.addEventListener("click", () => {
+  toolbarShown = !toolbarShown;
+  applyToolbarVisibility();
+});
+
+const renameBtn = iconBtn("pencil", "重命名当前笔记", "icon-btn hide-mobile");
+const deleteBtn = iconBtn("trash", "删除当前笔记（移到 .trash）", "icon-btn hide-mobile danger-hover");
+renameBtn.disabled = deleteBtn.disabled = true;
+topbar.append(drawerBtn, currentPathEl, saveStateEl, modeSwitch, toolbarBtn, renameBtn, deleteBtn);
+
+const tabbar = el("div"); tabbar.id = "tabbar";
 const banner = el("div"); banner.id = "banner";
 const editorWrap = el("div"); editorWrap.id = "editor-wrap";
 const emptyState = el("div"); emptyState.id = "empty-state";
-emptyState.textContent = "从左侧选择一篇笔记，或新建一篇。";
+emptyState.innerHTML = icon("gem", 40);
+emptyState.append(el("p", undefined, "从左侧选择一篇笔记，或新建一篇。"));
+emptyState.append(el("p", "empty-hint", "小贴士：复制图片后在笔记里 Ctrl+V 即可上传并插入引用。"));
 const editorEl = el("div"); editorEl.id = "editor"; editorEl.style.display = "none";
 editorWrap.append(emptyState, editorEl);
-main.append(topbar, banner, editorWrap);
+main.append(topbar, tabbar, banner, editorWrap);
 app.append(sidebar, overlay, main);
+
+const fileInput = el("input");
+fileInput.type = "file";
+fileInput.accept = "image/*";
+fileInput.multiple = true;
+fileInput.style.display = "none";
+document.body.append(fileInput);
 
 function closeDrawer(): void {
   sidebar.classList.remove("open");
   overlay.classList.remove("show");
 }
 
-// ---------------------------------------------------------------- banner
+// ---------------------------------------------------------------- banner / toast
 interface BannerAction { label: string; run: () => void | Promise<void> }
 function showBanner(message: string, actions: BannerAction[]): void {
   banner.replaceChildren(el("span", "msg", message));
@@ -132,27 +288,52 @@ function showBanner(message: string, actions: BannerAction[]): void {
     btn.addEventListener("click", () => { void action.run(); });
     banner.append(btn);
   }
-  const dismiss = el("button", "btn", "关闭");
+  const dismiss = iconBtn("x", "关闭");
   dismiss.addEventListener("click", hideBanner);
   banner.append(dismiss);
   banner.classList.add("show");
 }
 function hideBanner(): void { banner.classList.remove("show"); banner.replaceChildren(); }
 
-// ---------------------------------------------------------------- save state
+let toastTimer: number | undefined;
+function toast(message: string): void {
+  setSaveState(message);
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => renderSaveState(), 3000);
+}
+
 function setSaveState(text: string, conflict = false): void {
   saveStateEl.textContent = text;
   saveStateEl.classList.toggle("conflict", conflict);
 }
+function renderSaveState(): void {
+  const tab = activeTab();
+  if (!tab) { setSaveState(""); return; }
+  if (tab.conflict) setSaveState("冲突：远端已被修改", true);
+  else if (tab.saveError) setSaveState("保存失败", true);
+  else if (tab.saving) setSaveState("保存中…");
+  else if (tab.dirty) setSaveState("未保存");
+  else setSaveState("");
+}
 
 // ---------------------------------------------------------------- editor
+// Track modifier keys for link clicks: Vditor's link.click callback does not
+// receive the mouse event.
+let lastClickModified = false;
+editorWrap.addEventListener("mousedown", (e) => {
+  lastClickModified = e.ctrlKey || e.metaKey;
+}, true);
+
 const vditor = new Vditor(editorEl, {
   mode: "ir",
   lang: "zh_CN",
   cdn: "/vditor", // self-hosted; Vditor appends /dist/... (verified in source)
   theme: effectiveTheme() === "dark" ? "dark" : "classic",
   cache: { enable: false }, // drafts are managed by us, per note
-  upload: { handler: () => null }, // upload disabled in v1; toolbar omits it too
+  upload: { handler: () => null }, // uploads go through /api/upload (paste/drop/button)
+  // Toolbar is hidden by CSS by default (user knows markdown); the topbar
+  // sliders button toggles it. Vditor's own toolbarConfig.hide is a 5px
+  // hover-to-expand strip, which is not "hidden" enough.
   toolbar: [
     "edit-mode", "|",
     "headings", "bold", "italic", "strike", "|",
@@ -162,24 +343,72 @@ const vditor = new Vditor(editorEl, {
     "fullscreen",
   ],
   preview: {
+    mode: "editor", // SV = pure source, no split preview pane
+    markdown: { codeBlockPreview: true, mathBlockPreview: true },
     theme: { current: effectiveTheme() === "dark" ? "dark" : "light" },
     hljs: { style: effectiveTheme() === "dark" ? "native" : "github" },
+  },
+  link: {
+    isOpen: false,
+    click: (marker: Element) => { void handleLinkClick(marker.textContent ?? ""); },
   },
   input: () => onEditorInput(),
   after: () => { editorReady = true; applyTheme(); },
 });
 
-function editorMarkdown(): string {
-  return rewriter.toVault(vditor.getValue());
+function editorScrollEl(): HTMLElement | null {
+  const tab = activeTab();
+  const selector = tab?.mode === "sv" ? ".vditor-sv" : ".vditor-ir";
+  return editorEl.querySelector<HTMLElement>(selector);
 }
+
+/** Pull the live editor state into the active tab record. */
+function syncActiveTab(): void {
+  const tab = activeTab();
+  if (!tab || !editorReady) return;
+  tab.content = vditor.getValue();
+  tab.mode = vditor.getCurrentMode() === "sv" ? "sv" : "ir";
+  tab.scrollTop = editorScrollEl()?.scrollTop ?? tab.scrollTop;
+}
+
+function vaultContent(tab: Tab): string {
+  return rewriter.toVault(tab.content, tab.path);
+}
+
+/** Switch IR/SV via Vditor's own (hidden) edit-mode menu buttons. */
+function setEditorMode(mode: Mode): void {
+  if (!editorReady || vditor.getCurrentMode() === mode) { renderModeSwitch(); return; }
+  const scroll = editorScrollEl()?.scrollTop ?? 0;
+  const btn = editorEl.querySelector<HTMLButtonElement>(`button[data-mode="${mode}"]`);
+  btn?.click();
+  requestAnimationFrame(() => {
+    const scroller = editorScrollEl();
+    if (scroller) scroller.scrollTop = scroll;
+  });
+  renderModeSwitch();
+}
+function renderModeSwitch(): void {
+  const mode = activeTab()?.mode ?? (editorReady ? vditor.getCurrentMode() : "ir");
+  irBtn.classList.toggle("active", mode === "ir");
+  svBtn.classList.toggle("active", mode === "sv");
+}
+irBtn.addEventListener("click", () => {
+  const tab = activeTab();
+  if (tab) tab.mode = "ir";
+  setEditorMode("ir");
+});
+svBtn.addEventListener("click", () => {
+  const tab = activeTab();
+  if (tab) tab.mode = "sv";
+  setEditorMode("sv");
+});
 
 // ---------------------------------------------------------------- drafts
 interface Draft { content: string; ts: number }
 const draftKey = (path: string) => `vault-draft:${path}`;
-function saveDraft(): void {
-  if (!currentPath) return;
-  const draft: Draft = { content: editorMarkdown(), ts: Date.now() };
-  try { localStorage.setItem(draftKey(currentPath), JSON.stringify(draft)); } catch { /* quota */ }
+function saveDraft(tab: Tab): void {
+  const draft: Draft = { content: vaultContent(tab), ts: Date.now() };
+  try { localStorage.setItem(draftKey(tab.path), JSON.stringify(draft)); } catch { /* quota */ }
 }
 function loadDraft(path: string): Draft | null {
   try {
@@ -189,98 +418,533 @@ function loadDraft(path: string): Draft | null {
 }
 function clearDraft(path: string): void { localStorage.removeItem(draftKey(path)); }
 
-// ---------------------------------------------------------------- saving
-function onEditorInput(): void {
-  if (!currentPath) return;
-  dirty = true;
-  setSaveState("未保存");
-  saveDraft();
-  window.clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(() => { void save(); }, 2000);
+// ---------------------------------------------------------------- saving (per tab)
+function scheduleSave(tab: Tab): void {
+  window.clearTimeout(saveTimers.get(tab.path));
+  saveTimers.set(tab.path, window.setTimeout(() => { void saveTab(tab); }, 2000));
 }
 
-async function save(opts: { force?: boolean } = {}): Promise<void> {
-  if (!currentPath || !dirty && !opts.force) return;
-  if (saving) { saveQueued = true; return; }
-  saving = true;
-  const path = currentPath;
-  const content = editorMarkdown();
-  setSaveState("保存中…");
+function markDirty(tab: Tab): void {
+  tab.dirty = vaultContent(tab) !== tab.savedVault;
+  if (tab.dirty) {
+    saveDraft(tab);
+    scheduleSave(tab);
+  }
+  renderTabs();
+  renderSaveState();
+}
+
+function onEditorInput(): void {
+  const tab = activeTab();
+  if (!tab) return;
+  tab.content = vditor.getValue();
+  markDirty(tab);
+}
+
+async function saveTab(tab: Tab, opts: { force?: boolean } = {}): Promise<boolean> {
+  if (tab.path === activePath) syncActiveTab();
+  if (!tab.dirty && !opts.force) return true;
+  if (tab.saving) { tab.saveQueued = true; return false; }
+  tab.saving = true;
+  renderSaveState();
+  const content = vaultContent(tab);
   try {
     const result = await api<{ etag: string }>("/api/file", {
       method: "PUT",
       body: JSON.stringify({
-        path,
+        path: tab.path,
         content,
-        etag: opts.force ? undefined : currentEtag ?? undefined,
+        etag: opts.force ? undefined : tab.etag ?? undefined,
         force: opts.force || undefined,
       }),
     });
-    if (currentPath === path) {
-      currentEtag = result.etag;
-      // Only clear dirty/draft if nothing newer was typed during the save.
-      if (editorMarkdown() === content) {
-        dirty = false;
-        clearDraft(path);
-        setSaveState(`已保存 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`);
-      } else {
-        setSaveState("未保存");
-      }
+    tab.etag = result.etag;
+    tab.savedVault = content;
+    tab.conflict = false;
+    tab.saveError = null;
+    if (tab.path === activePath) syncActiveTab();
+    tab.dirty = vaultContent(tab) !== tab.savedVault;
+    if (!tab.dirty) clearDraft(tab.path);
+    if (tab.path === activePath) {
       hideBanner();
+      if (!tab.dirty) {
+        setSaveState(`已保存 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`);
+      }
     }
+    return true;
   } catch (e) {
     if (e instanceof ApiError && e.status === 409) {
-      setSaveState("冲突：远端已被修改", true);
-      showConflictBanner(path);
+      tab.conflict = true;
+      if (tab.path === activePath) showConflictBanner(tab);
     } else {
-      setSaveState("保存失败", true);
-      showBanner(`保存失败：${e instanceof Error ? e.message : String(e)}（草稿已保存在本机）`, [
-        { label: "重试保存", run: () => save(opts) },
-      ]);
+      tab.saveError = e instanceof Error ? e.message : String(e);
+      if (tab.path === activePath) {
+        showBanner(`保存失败：${tab.saveError}（草稿已保存在本机）`, [
+          { label: "重试保存", run: async () => { await saveTab(tab, opts); } },
+        ]);
+      }
     }
+    return false;
   } finally {
-    saving = false;
-    if (saveQueued) { saveQueued = false; void save(); }
+    tab.saving = false;
+    renderTabs();
+    renderSaveState();
+    if (tab.saveQueued) {
+      tab.saveQueued = false;
+      void saveTab(tab);
+    }
   }
 }
 
-function showConflictBanner(path: string): void {
-  showBanner("远端文件已被修改（可能是桌面 Obsidian 同步了新版本）。本地内容未被覆盖，请选择：", [
-    {
-      label: "重新加载远端",
-      run: async () => { clearDraft(path); hideBanner(); await openNote(path, { skipDraftCheck: true }); },
-    },
-    {
-      label: "另存为副本",
-      run: async () => {
-        const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-        const dot = path.lastIndexOf(".");
-        const copyPath = dot > path.lastIndexOf("/") ? `${path.slice(0, dot)}-副本-${ts}${path.slice(dot)}` : `${path}-副本-${ts}`;
-        await api("/api/file", {
-          method: "PUT",
-          body: JSON.stringify({ path: copyPath, content: editorMarkdown() }),
-        });
-        hideBanner();
-        await refreshTree();
-        await openNote(copyPath);
+function showConflictBanner(tab: Tab): void {
+  showBanner(
+    `「${basename(tab.path)}」远端文件已被修改（可能是桌面 Obsidian 同步了新版本）。本地内容未被覆盖，请选择：`,
+    [
+      {
+        label: "重新加载远端",
+        run: async () => {
+          clearDraft(tab.path);
+          hideBanner();
+          await reloadTab(tab);
+        },
       },
-    },
-    {
-      label: "强制覆盖远端",
-      run: async () => { hideBanner(); dirty = true; await save({ force: true }); },
-    },
-  ]);
+      {
+        label: "另存为副本",
+        run: async () => {
+          const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+          const dot = tab.path.lastIndexOf(".");
+          const copyPath = dot > tab.path.lastIndexOf("/")
+            ? `${tab.path.slice(0, dot)}-副本-${ts}${tab.path.slice(dot)}`
+            : `${tab.path}-副本-${ts}`;
+          await api("/api/file", {
+            method: "PUT",
+            body: JSON.stringify({ path: copyPath, content: vaultContent(tab) }),
+          });
+          tab.conflict = false;
+          hideBanner();
+          await refreshTree();
+          await openNote(copyPath);
+          renderTabs();
+        },
+      },
+      {
+        label: "强制覆盖远端",
+        run: async () => { hideBanner(); await saveTab(tab, { force: true }); },
+      },
+    ],
+  );
+}
+
+async function reloadTab(tab: Tab): Promise<void> {
+  const data = await api<FileData>(`/api/file?path=${encodeURIComponent(tab.path)}`);
+  tab.etag = data.etag;
+  tab.savedVault = data.content;
+  tab.content = rewriter.toEditor(data.content, tab.path);
+  tab.dirty = false;
+  tab.conflict = false;
+  tab.saveError = null;
+  tab.uploadedAt = data.uploaded;
+  if (tab.path === activePath) showTabInEditor(tab);
+  renderTabs();
+  renderSaveState();
 }
 
 window.addEventListener("keydown", (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === "s") {
     e.preventDefault();
-    window.clearTimeout(saveTimer);
-    void save();
+    const tab = activeTab();
+    if (tab) {
+      window.clearTimeout(saveTimers.get(tab.path));
+      void saveTab(tab);
+    }
+  } else if (mod && e.shiftKey && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    sidebar.classList.add("open");
+    overlay.classList.add("show");
+    showSidePanel("search");
+  } else if (e.altKey && /^[1-9]$/.test(e.key)) {
+    // Alt+1..9 switches tabs (Ctrl+Tab is reserved by browsers).
+    const target = tabs[Number(e.key) - 1];
+    if (target) { e.preventDefault(); activateTab(target.path); }
+  } else if (mod && (e.key === "PageDown" || e.key === "PageUp")) {
+    if (tabs.length > 1 && activePath) {
+      e.preventDefault();
+      const i = tabs.findIndex((t) => t.path === activePath);
+      const next = tabs[(i + (e.key === "PageDown" ? 1 : -1) + tabs.length) % tabs.length];
+      activateTab(next.path);
+    }
   }
 });
 window.addEventListener("beforeunload", (e) => {
-  if (dirty) { saveDraft(); e.preventDefault(); }
+  let anyDirty = false;
+  for (const tab of tabs) {
+    if (tab.path === activePath) syncActiveTab();
+    if (tab.dirty) { saveDraft(tab); anyDirty = true; }
+  }
+  if (anyDirty) e.preventDefault();
+});
+
+// ---------------------------------------------------------------- tabs
+function persistTabs(): void {
+  try {
+    localStorage.setItem(
+      "vault-tabs",
+      JSON.stringify({ paths: tabs.map((t) => t.path), active: activePath }),
+    );
+  } catch { /* quota */ }
+}
+
+function renderTabs(): void {
+  tabbar.replaceChildren();
+  tabbar.classList.toggle("show", tabs.length > 0);
+  for (const tab of tabs) {
+    const node = el("div", "tab");
+    if (tab.path === activePath) node.classList.add("active");
+    node.title = tab.path;
+    node.append(el("span", "tab-icon"));
+    node.lastElementChild!.innerHTML = icon("file-text", 14);
+    node.append(el("span", "tab-label", basename(tab.path).replace(/\.(md|markdown|txt)$/i, "")));
+    if (tab.conflict || tab.saveError) {
+      const warn = el("span", "tab-warn");
+      warn.innerHTML = icon("alert-triangle", 13);
+      warn.title = tab.conflict ? "保存冲突" : `保存失败：${tab.saveError}`;
+      node.append(warn);
+    } else if (tab.dirty) {
+      node.append(el("span", "tab-dot"));
+    }
+    const close = iconBtn("x", "关闭标签", "tab-close");
+    close.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeTab(tab.path);
+    });
+    node.append(close);
+    node.addEventListener("click", () => activateTab(tab.path));
+    node.addEventListener("auxclick", (e) => {
+      if (e.button === 1) { e.preventDefault(); closeTab(tab.path); }
+    });
+    node.addEventListener("mousedown", (e) => {
+      if (e.button === 1) e.preventDefault(); // no autoscroll on middle click
+    });
+    tabbar.append(node);
+  }
+  const active = tabbar.querySelector(".tab.active");
+  active?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function showTabInEditor(tab: Tab): void {
+  emptyState.style.display = "none";
+  editorEl.style.display = "";
+  currentPathEl.textContent = tab.path;
+  currentPathEl.title = tab.path;
+  renameBtn.disabled = deleteBtn.disabled = false;
+  vditor.setValue(tab.content, true);
+  setEditorMode(tab.mode);
+  requestAnimationFrame(() => {
+    const scroller = editorScrollEl();
+    if (scroller) scroller.scrollTop = tab.scrollTop;
+  });
+  renderModeSwitch();
+  renderSaveState();
+}
+
+function activateTab(path: string): void {
+  const tab = tabOf(path);
+  if (!tab) return;
+  if (activePath && activePath !== path) syncActiveTab();
+  activePath = path;
+  expandAncestors(path);
+  showTabInEditor(tab);
+  renderTabs();
+  renderTree();
+  persistTabs();
+  closeDrawer();
+  if (tab.conflict) showConflictBanner(tab);
+  else if (tab.saveError) {
+    showBanner(`「${basename(tab.path)}」上次保存失败：${tab.saveError}（草稿已保存在本机）`, [
+      { label: "重试保存", run: async () => { await saveTab(tab); } },
+    ]);
+  } else {
+    hideBanner();
+    maybeOfferDraft(tab);
+  }
+}
+
+function closeTab(path: string, opts: { force?: boolean } = {}): void {
+  const index = tabs.findIndex((t) => t.path === path);
+  if (index < 0) return;
+  const tab = tabs[index];
+  if (path === activePath) syncActiveTab();
+  if (tab.dirty && !opts.force) {
+    saveDraft(tab);
+    if (!confirm(`「${basename(path)}」有未保存修改，仍要关闭吗？（草稿保留在本机，重新打开时可恢复）`)) {
+      return;
+    }
+  }
+  window.clearTimeout(saveTimers.get(path));
+  tabs.splice(index, 1);
+  if (activePath === path) {
+    const neighbor = tabs[Math.min(index, tabs.length - 1)];
+    activePath = null;
+    if (neighbor) {
+      activateTab(neighbor.path);
+    } else {
+      currentPathEl.textContent = "未打开笔记";
+      renameBtn.disabled = deleteBtn.disabled = true;
+      editorEl.style.display = "none";
+      emptyState.style.display = "";
+      setSaveState("");
+      hideBanner();
+      renderTabs();
+      renderTree();
+    }
+  } else {
+    renderTabs();
+  }
+  persistTabs();
+}
+
+function maybeOfferDraft(tab: Tab): void {
+  if (tab.draftChecked) return;
+  tab.draftChecked = true;
+  const draft = loadDraft(tab.path);
+  if (!draft || draft.content === tab.savedVault) return;
+  if (draft.ts > new Date(tab.uploadedAt).getTime()) {
+    showBanner(`「${basename(tab.path)}」有一份比远端更新的本机草稿（可能上次没保存成功）。`, [
+      {
+        label: "恢复草稿",
+        run: () => {
+          tab.content = rewriter.toEditor(draft.content, tab.path);
+          hideBanner();
+          if (tab.path === activePath) showTabInEditor(tab);
+          markDirty(tab);
+        },
+      },
+      { label: "丢弃草稿", run: () => { clearDraft(tab.path); hideBanner(); } },
+    ]);
+  } else {
+    clearDraft(tab.path); // stale draft, remote is newer
+  }
+}
+
+async function fetchTab(path: string): Promise<Tab> {
+  const data = await api<FileData>(`/api/file?path=${encodeURIComponent(path)}`);
+  return {
+    path: data.path,
+    etag: data.etag,
+    content: rewriter.toEditor(data.content, data.path),
+    savedVault: data.content,
+    dirty: false,
+    mode: "ir",
+    scrollTop: 0,
+    conflict: false,
+    saveError: null,
+    saving: false,
+    saveQueued: false,
+    draftChecked: false,
+    uploadedAt: data.uploaded,
+  };
+}
+
+/** Open a note in a new tab (or activate the existing one). */
+async function openNote(path: string): Promise<void> {
+  if (tabOf(path)) {
+    activateTab(path);
+    return;
+  }
+  let tab: Tab;
+  try {
+    tab = await fetchTab(path);
+  } catch (e) {
+    showBanner(`打开失败：${e instanceof Error ? e.message : String(e)}`, []);
+    return;
+  }
+  tabs.push(tab);
+  activateTab(path);
+}
+
+/** Wikilink plain click: navigate in the current tab when safe. */
+async function openInCurrentTab(path: string): Promise<void> {
+  if (tabOf(path) || !activePath) {
+    await openNote(path);
+    return;
+  }
+  const current = activeTab()!;
+  syncActiveTab();
+  if (current.dirty) {
+    const saved = await saveTab(current);
+    if (!saved || current.dirty) {
+      toast("当前笔记未保存成功，已在新标签打开目标");
+      await openNote(path);
+      return;
+    }
+  }
+  let tab: Tab;
+  try {
+    tab = await fetchTab(path);
+  } catch (e) {
+    showBanner(`打开失败：${e instanceof Error ? e.message : String(e)}`, []);
+    return;
+  }
+  tab.mode = current.mode;
+  const index = tabs.findIndex((t) => t.path === current.path);
+  window.clearTimeout(saveTimers.get(current.path));
+  tabs.splice(index, 1, tab);
+  activePath = null; // force full activation path
+  activateTab(path);
+}
+
+// ---------------------------------------------------------------- wikilinks
+async function handleLinkClick(href: string): Promise<void> {
+  const current = activeTab();
+  if (href.startsWith("#vault-asset/")) {
+    const assetPath = decodeURIComponent(href.slice("#vault-asset/".length));
+    window.open(`/api/asset?path=${encodeURIComponent(assetPath)}`, "_blank");
+    return;
+  }
+  if (href.startsWith("#vault-open/")) {
+    const inner = decodeURIComponent(href.slice("#vault-open/".length));
+    const target = inner.split("#")[0];
+    const resolved = current ? rewriter.resolveNote(target, current.path) : null;
+    if (resolved) {
+      // Heading anchors: open the file only (no scroll-to-heading yet).
+      if (lastClickModified) await openNote(resolved);
+      else await openInCurrentTab(resolved);
+      return;
+    }
+    // Unresolved: offer to create it next to the current note.
+    const dir = current ? dirname(current.path) : "";
+    let createPath = target.replace(/^\/+/, "");
+    if (!TEXT_RE.test(createPath)) createPath += ".md";
+    if (dir && !createPath.includes("/")) createPath = `${dir}/${createPath}`;
+    showBanner(`笔记「${target}」不存在。`, [
+      {
+        label: `创建 ${createPath}`,
+        run: async () => {
+          try {
+            await api("/api/file", {
+              method: "PUT",
+              body: JSON.stringify({ path: createPath, content: "" }),
+            });
+            hideBanner();
+            await refreshTree();
+            if (lastClickModified) await openNote(createPath);
+            else await openInCurrentTab(createPath);
+          } catch (e) {
+            showBanner(`创建失败：${e instanceof Error ? e.message : String(e)}`, []);
+          }
+        },
+      },
+    ]);
+    return;
+  }
+  if (/^https?:\/\//i.test(href)) window.open(href, "_blank", "noopener");
+}
+
+// ---------------------------------------------------------------- image upload
+let uploadSeq = 0;
+
+async function uploadImage(file: File): Promise<string> {
+  const form = new FormData();
+  form.append("file", file, file.name || "image.png");
+  const res = await fetch("/api/upload", { method: "POST", body: form });
+  const data = (await res.json().catch(() => ({}))) as { path?: string; error?: string };
+  if (!res.ok || !data.path) {
+    throw new ApiError(res.status, data.error ?? `上传失败 (${res.status})`);
+  }
+  return data.path;
+}
+
+/** Replace a placeholder in a tab's content (live editor if it's active). */
+function replacePlaceholder(tab: Tab, placeholder: string, replacement: string): void {
+  if (tab.path === activePath && editorReady) {
+    const scroll = editorScrollEl()?.scrollTop ?? 0;
+    const value = vditor.getValue();
+    if (value.includes(placeholder)) {
+      vditor.setValue(value.replace(placeholder, replacement));
+      requestAnimationFrame(() => {
+        const scroller = editorScrollEl();
+        if (scroller) scroller.scrollTop = scroll;
+      });
+    }
+    tab.content = vditor.getValue();
+  } else {
+    tab.content = tab.content.replace(placeholder, replacement);
+  }
+  markDirty(tab);
+}
+
+async function insertUploadedImages(files: File[]): Promise<void> {
+  const tab = activeTab();
+  const images = files.filter((f) => f.type.startsWith("image/") || isImageName(f.name));
+  if (!images.length) return;
+  if (!tab) {
+    // No note open: upload only, tell the user where it landed.
+    for (const file of images) {
+      try {
+        const path = await uploadImage(file);
+        toast(`已上传到 ${path}`);
+      } catch (e) {
+        showBanner(`上传失败：${e instanceof Error ? e.message : String(e)}`, []);
+      }
+    }
+    await refreshTree();
+    return;
+  }
+  for (const file of images) {
+    const id = ++uploadSeq;
+    const placeholder = `【图片上传中 ${id}：${file.name || "剪贴板图片"}】`;
+    vditor.insertValue(placeholder, false);
+    tab.content = vditor.getValue();
+    try {
+      const assetPath = await uploadImage(file);
+      const alt = basename(assetPath).replace(/\.[^.]+$/, "").replace(/[[\]]/g, "");
+      const snippet = rewriter.registerUploadedImage(tab.path, assetPath, alt);
+      replacePlaceholder(tab, placeholder, snippet);
+      toast(`图片已上传到 ${assetPath}`);
+    } catch (e) {
+      replacePlaceholder(tab, placeholder, "");
+      showBanner(
+        `图片上传失败：${e instanceof Error ? e.message : String(e)}`,
+        [],
+      );
+    }
+  }
+  // Refresh the tree so assets/ shows the new files; editor focus untouched.
+  await refreshTree();
+  vditor.focus();
+}
+
+// Paste: intercept before Vditor sees it (capture phase on the wrapper).
+editorWrap.addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.files ?? [])].filter(
+    (f) => f.type.startsWith("image/"),
+  );
+  if (!files.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+  void insertUploadedImages(files);
+}, true);
+
+editorWrap.addEventListener("dragover", (e) => {
+  if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+});
+editorWrap.addEventListener("drop", (e) => {
+  const files = [...(e.dataTransfer?.files ?? [])].filter(
+    (f) => f.type.startsWith("image/") || isImageName(f.name),
+  );
+  if (!files.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+  vditor.focus();
+  void insertUploadedImages(files);
+}, true);
+
+uploadBtn.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => {
+  const files = [...(fileInput.files ?? [])];
+  fileInput.value = "";
+  if (files.length) void insertUploadedImages(files);
 });
 
 // ---------------------------------------------------------------- tree
@@ -338,23 +1002,44 @@ function renderTree(): void {
     for (const child of sortedChildren(node)) {
       if (!matches(child)) continue;
       const row = el("div", "tree-row");
+      const isOpen = tabs.some((t) => t.path === child.path);
       if (!child.isFolder && !TEXT_RE.test(child.path)) row.classList.add("non-md");
-      if (child.path === currentPath) row.classList.add("active");
-      const isCollapsed = !filter && collapsed.has(child.path);
-      row.append(el("span", "caret", child.isFolder ? (isCollapsed ? "▶" : "▼") : ""));
-      row.append(el("span", "label", child.isFolder ? `📁 ${child.name}` : child.name));
+      if (child.path === activePath) row.classList.add("active");
+      else if (isOpen) row.classList.add("open-tab");
+      // Filtering auto-expands hit paths; otherwise folders default collapsed.
+      const isExpanded = filter ? true : expanded.has(child.path);
+      const caret = el("span", "caret" + (isExpanded ? " expanded" : ""));
+      if (child.isFolder) caret.innerHTML = icon("chevron-right", 14);
+      row.append(caret);
+      const nodeIcon = el("span", "node-icon");
+      nodeIcon.innerHTML = icon(
+        child.isFolder
+          ? isExpanded ? "folder-open" : "folder"
+          : isImageName(child.name) ? "image"
+          : TEXT_RE.test(child.path) ? "file-text" : "file",
+        16,
+      );
+      row.append(nodeIcon);
+      row.append(el("span", "label", child.name));
       row.title = child.path;
       const actions = el("span", "row-actions");
-      const rename = el("button", "icon-btn", "✎"); rename.title = "重命名";
-      rename.addEventListener("click", (e) => { e.stopPropagation(); void renamePath(child.path, child.isFolder); });
-      const del = el("button", "icon-btn", "🗑"); del.title = "删除（移到 .trash）";
-      del.addEventListener("click", (e) => { e.stopPropagation(); void deletePath(child.path); });
+      const rename = iconBtn("pencil", "重命名");
+      rename.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void renamePath(child.path);
+      });
+      const del = iconBtn("trash", "删除（移到 .trash）");
+      del.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void deletePath(child.path);
+      });
       actions.append(rename, del);
       row.append(actions);
       row.addEventListener("click", () => {
         if (child.isFolder) {
-          if (collapsed.has(child.path)) collapsed.delete(child.path);
-          else collapsed.add(child.path);
+          if (expanded.has(child.path)) expanded.delete(child.path);
+          else expanded.add(child.path);
+          persistExpanded();
           renderTree();
         } else if (TEXT_RE.test(child.path)) {
           void openNote(child.path);
@@ -363,7 +1048,7 @@ function renderTree(): void {
         }
       });
       container.append(row);
-      if (child.isFolder && !isCollapsed) {
+      if (child.isFolder && isExpanded) {
         const kids = el("div", "tree-children");
         renderNode(child, kids);
         container.append(kids);
@@ -376,73 +1061,93 @@ function renderTree(): void {
   }
 }
 
+collapseBtn.addEventListener("click", () => {
+  const allFolders = tree.folders;
+  const anyCollapsed = allFolders.some((f) => !expanded.has(f));
+  expanded.clear();
+  if (anyCollapsed) for (const f of allFolders) expanded.add(f);
+  persistExpanded();
+  collapseBtn.title = anyCollapsed ? "全部折叠" : "全部展开";
+  renderTree();
+});
+
 async function refreshTree(): Promise<void> {
   tree = await api<TreeData>("/api/tree");
-  rewriter = new ImageRewriter(tree.files.map((f) => f.path));
+  rewriter.updateFiles(tree.files.map((f) => f.path));
   renderTree();
 }
 
-// ---------------------------------------------------------------- notes
-async function openNote(path: string, opts: { skipDraftCheck?: boolean } = {}): Promise<void> {
-  if (dirty && currentPath && currentPath !== path) {
-    saveDraft();
-    window.clearTimeout(saveTimer);
-    await save();
-  }
-  let data: FileData;
-  try {
-    data = await api<FileData>(`/api/file?path=${encodeURIComponent(path)}`);
-  } catch (e) {
-    showBanner(`打开失败：${e instanceof Error ? e.message : String(e)}`, []);
+// ---------------------------------------------------------------- full-text search
+let searchTimer: number | undefined;
+let searchSeq = 0;
+fullSearchInput.addEventListener("input", () => {
+  window.clearTimeout(searchTimer);
+  const q = fullSearchInput.value.trim();
+  if (!q) {
+    searchStatus.textContent = "输入关键词搜索全部笔记正文";
+    searchResults.replaceChildren();
     return;
   }
-  currentPath = data.path;
-  currentEtag = data.etag;
-  dirty = false;
-  currentPathEl.textContent = data.path;
-  renameBtn.disabled = deleteBtn.disabled = false;
-  emptyState.style.display = "none";
-  editorEl.style.display = "";
-  vditor.setValue(rewriter.toEditor(data.content, data.path), true);
-  setSaveState("");
-  hideBanner();
-  renderTree();
-  closeDrawer();
+  searchStatus.textContent = "搜索中…";
+  searchTimer = window.setTimeout(() => { void runSearch(q); }, 400);
+});
 
-  if (!opts.skipDraftCheck) {
-    const draft = loadDraft(path);
-    if (draft && draft.content !== data.content) {
-      if (draft.ts > new Date(data.uploaded).getTime()) {
-        showBanner("发现一份比远端更新的本机草稿（可能上次没保存成功）。", [
-          {
-            label: "恢复草稿",
-            run: () => {
-              vditor.setValue(rewriter.toEditor(draft.content, path), true);
-              dirty = true;
-              setSaveState("未保存（草稿）");
-              hideBanner();
-              window.clearTimeout(saveTimer);
-              saveTimer = window.setTimeout(() => { void save(); }, 2000);
-            },
-          },
-          { label: "丢弃草稿", run: () => { clearDraft(path); hideBanner(); } },
-        ]);
-      } else {
-        clearDraft(path); // stale draft, remote is newer
-      }
+function highlighted(text: string, q: string): HTMLElement {
+  const span = el("span");
+  const lower = text.toLowerCase();
+  const needle = q.toLowerCase();
+  let i = 0;
+  for (;;) {
+    const at = lower.indexOf(needle, i);
+    if (at < 0) {
+      span.append(document.createTextNode(text.slice(i)));
+      break;
     }
+    span.append(document.createTextNode(text.slice(i, at)));
+    span.append(el("mark", undefined, text.slice(at, at + q.length)));
+    i = at + q.length;
   }
+  return span;
 }
 
-function closeNote(): void {
-  currentPath = null;
-  currentEtag = null;
-  dirty = false;
-  currentPathEl.textContent = "未打开笔记";
-  setSaveState("");
-  renameBtn.disabled = deleteBtn.disabled = true;
-  editorEl.style.display = "none";
-  emptyState.style.display = "";
+async function runSearch(q: string): Promise<void> {
+  const seq = ++searchSeq;
+  try {
+    const data = await api<SearchData>(`/api/search?q=${encodeURIComponent(q)}`);
+    if (seq !== searchSeq) return; // stale response
+    searchResults.replaceChildren();
+    const notes: string[] = [
+      `扫描 ${data.scanned}/${data.totalFiles} 篇`,
+      `${data.results.length} 篇命中`,
+    ];
+    if (data.skippedLarge) notes.push(`跳过 ${data.skippedLarge} 篇超大文件`);
+    if (data.truncated) notes.push("结果已截断，请缩小关键词");
+    searchStatus.textContent = notes.join(" · ");
+    if (!data.results.length) {
+      searchResults.append(el("div", "tree-empty", "没有找到包含该关键词的笔记"));
+      return;
+    }
+    for (const result of data.results) {
+      const group = el("div", "search-group");
+      const head = el("div", "search-path");
+      head.innerHTML = icon("file-text", 14);
+      head.append(el("span", undefined, result.path));
+      head.title = result.path;
+      head.addEventListener("click", () => { void openNote(result.path); });
+      group.append(head);
+      for (const match of result.matches) {
+        const line = el("div", "search-line");
+        line.append(el("span", "search-lineno", String(match.line)));
+        line.append(highlighted(match.text, q));
+        line.addEventListener("click", () => { void openNote(result.path); });
+        group.append(line);
+      }
+      searchResults.append(group);
+    }
+  } catch (e) {
+    if (seq !== searchSeq) return;
+    searchStatus.textContent = `搜索失败：${e instanceof Error ? e.message : String(e)}`;
+  }
 }
 
 // ---------------------------------------------------------------- fs actions
@@ -451,9 +1156,10 @@ async function fsAction(body: Record<string, unknown>): Promise<void> {
 }
 
 function currentDir(): string {
-  if (!currentPath) return "";
-  const i = currentPath.lastIndexOf("/");
-  return i >= 0 ? currentPath.slice(0, i + 1) : "";
+  const tab = activeTab();
+  if (!tab) return "";
+  const dir = dirname(tab.path);
+  return dir ? dir + "/" : "";
 }
 
 newNoteBtn.addEventListener("click", async () => {
@@ -474,7 +1180,11 @@ newFolderBtn.addEventListener("click", async () => {
   const input = prompt("新文件夹路径：", currentDir());
   if (!input?.trim()) return;
   try {
-    await fsAction({ action: "mkdir", path: input.trim().replace(/^\/+|\/+$/g, "") });
+    const path = input.trim().replace(/^\/+|\/+$/g, "");
+    await fsAction({ action: "mkdir", path });
+    expandAncestors(path + "/x");
+    expanded.add(path);
+    persistExpanded();
     await refreshTree();
   } catch (e) {
     alert(`新建文件夹失败：${e instanceof Error ? e.message : String(e)}`);
@@ -483,19 +1193,48 @@ newFolderBtn.addEventListener("click", async () => {
 
 refreshBtn.addEventListener("click", () => { void refreshTree().catch(reportError); });
 
-async function renamePath(path: string, _isFolder: boolean): Promise<void> {
+async function renamePath(path: string): Promise<void> {
   const to = prompt("重命名为（完整新路径）：", path);
   if (!to?.trim() || to.trim() === path) return;
+  const dest = to.trim().replace(/^\/+/, "");
   try {
-    if (path === currentPath && dirty) await save();
-    await fsAction({ action: "rename", path, to: to.trim().replace(/^\/+/, "") });
-    const draft = loadDraft(path);
-    if (draft) { localStorage.setItem(draftKey(to.trim()), JSON.stringify(draft)); clearDraft(path); }
-    await refreshTree();
-    if (path === currentPath) await openNote(to.trim(), { skipDraftCheck: true });
-    else if (currentPath?.startsWith(path + "/")) {
-      await openNote(to.trim() + currentPath.slice(path.length), { skipDraftCheck: true });
+    // Save any dirty tabs under the renamed path first.
+    for (const tab of tabs) {
+      if (tab.path === path || tab.path.startsWith(path + "/")) {
+        if (tab.dirty) await saveTab(tab);
+      }
     }
+    await fsAction({ action: "rename", path, to: dest });
+    for (const tab of tabs) {
+      if (tab.path === path || tab.path.startsWith(path + "/")) {
+        const newPath = dest + tab.path.slice(path.length);
+        const wasActive = tab.path === activePath;
+        const draft = loadDraft(tab.path);
+        if (draft) {
+          localStorage.setItem(draftKey(newPath), JSON.stringify(draft));
+          clearDraft(tab.path);
+        }
+        window.clearTimeout(saveTimers.get(tab.path));
+        tab.path = newPath;
+        if (wasActive) activePath = newPath;
+      }
+    }
+    // Keep expanded state pointing at the renamed folder.
+    for (const folder of [...expanded]) {
+      if (folder === path || folder.startsWith(path + "/")) {
+        expanded.delete(folder);
+        expanded.add(dest + folder.slice(path.length));
+      }
+    }
+    persistExpanded();
+    await refreshTree();
+    const tab = activeTab();
+    if (tab) {
+      currentPathEl.textContent = tab.path;
+      currentPathEl.title = tab.path;
+    }
+    renderTabs();
+    persistTabs();
   } catch (e) {
     alert(`重命名失败：${e instanceof Error ? e.message : String(e)}`);
   }
@@ -505,16 +1244,27 @@ async function deletePath(path: string): Promise<void> {
   if (!confirm(`把「${path}」移到 .trash？（软删除，可在 R2 里找回）`)) return;
   try {
     await fsAction({ action: "delete", path });
-    clearDraft(path);
-    if (currentPath === path || currentPath?.startsWith(path + "/")) closeNote();
+    const doomed = tabs
+      .filter((t) => t.path === path || t.path.startsWith(path + "/"))
+      .map((t) => t.path);
+    for (const doomedPath of doomed) {
+      clearDraft(doomedPath);
+      closeTab(doomedPath, { force: true });
+    }
     await refreshTree();
   } catch (e) {
     alert(`删除失败：${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
-renameBtn.addEventListener("click", () => { if (currentPath) void renamePath(currentPath, false); });
-deleteBtn.addEventListener("click", () => { if (currentPath) void deletePath(currentPath); });
+renameBtn.addEventListener("click", () => {
+  const tab = activeTab();
+  if (tab) void renamePath(tab.path);
+});
+deleteBtn.addEventListener("click", () => {
+  const tab = activeTab();
+  if (tab) void deletePath(tab.path);
+});
 
 function reportError(e: unknown): void {
   showBanner(`加载失败：${e instanceof Error ? e.message : String(e)}`, [
@@ -524,4 +1274,30 @@ function reportError(e: unknown): void {
 
 // ---------------------------------------------------------------- boot
 applyTheme();
-refreshTree().catch(reportError);
+applyToolbarVisibility();
+renderTabs();
+void (async () => {
+  try {
+    await refreshTree();
+  } catch (e) {
+    reportError(e);
+    return;
+  }
+  // Restore previously open tabs (content re-fetched; drafts still offered).
+  try {
+    const raw = localStorage.getItem("vault-tabs");
+    if (!raw) return;
+    const saved = JSON.parse(raw) as { paths?: string[]; active?: string | null };
+    for (const path of saved.paths ?? []) {
+      if (tabOf(path)) continue;
+      try {
+        tabs.push(await fetchTab(path));
+      } catch { /* file gone; skip */ }
+    }
+    if (tabs.length) {
+      const target =
+        saved.active && tabOf(saved.active) ? saved.active : tabs[tabs.length - 1].path;
+      activateTab(target);
+    }
+  } catch { /* corrupted storage; start fresh */ }
+})();

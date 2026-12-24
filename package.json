@@ -1,1 +1,24 @@
-{"dependencies":{"vditor":"^3.10.9"},"devDependencies":{"@cloudflare/workers-types":"^4.20241218.0","typescript":"^5.7.2","vite":"^6.0.7","vite-plugin-pwa":"^0.21.1","vite-plugin-static-copy":"^2.2.0","wrangler":"^4.0.0"},"name":"obsidian-r2-web","private":true,"scripts":{"build":"tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.functions.json && vite build","dev":"vite","preview":"vite preview","typecheck":"tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.functions.json"},"type":"module","version":"0.1.0"}
+{
+  "dependencies": {
+    "vditor": "^3.10.9"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20241218.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vite-plugin-pwa": "^0.21.1",
+    "vite-plugin-static-copy": "^2.2.0",
+    "wrangler": "^4.0.0"
+  },
+  "name": "obsidian-r2-web",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.functions.json && vite build",
+    "dev": "vite",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.functions.json",
+    "test:rewrite": "node --experimental-strip-types tests/rewrite.test.ts"
+  },
+  "type": "module",
+  "version": "0.2.0"
+}

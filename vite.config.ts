@@ -27,21 +27,22 @@ export default defineConfig({
         ],
       },
       workbox: {
-        // App shell + the Vditor subresources needed to edit offline.
-        // Heavy optional renderers (mermaid/echarts/mathjax/...) are runtime
-        // cached on first use instead of bloating the precache.
+        // App shell + the Vditor subresources needed to edit offline,
+        // including mermaid (explicitly supported, ~3.5MB, precached so it
+        // works on first offline use). Other heavy optional renderers
+        // (echarts/mathjax/...) are runtime cached on first use.
         globPatterns: [
           "**/*.{js,css,html,svg,ico,png,woff2}",
           "vditor/dist/js/lute/*.js",
           "vditor/dist/js/i18n/*.js",
           "vditor/dist/js/highlight.js/highlight.min.js",
+          "vditor/dist/js/mermaid/mermaid.min.js",
           "vditor/dist/css/**/*.css",
           "vditor/dist/js/highlight.js/styles/*.css",
         ],
         globIgnores: [
           "vditor/dist/index.js",
           "vditor/dist/method.js",
-          "vditor/dist/js/mermaid/**",
           "vditor/dist/js/echarts/**",
           "vditor/dist/js/mathjax/**",
           "vditor/dist/js/graphviz/**",
