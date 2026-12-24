@@ -7,8 +7,12 @@
 //    title ([!abstract] -> [!abstract] abstract) and mangles fold markers
 //    ([!warning]- -> [!warning] -). With callout off, IR round-trips
 //    byte-for-byte (verified against lute in node). The IR DOM then gets a
-//    purely cosmetic decoration (class + data attribute on the blockquote),
-//    which does not affect serialization (also verified).
+//    cosmetic decoration: the [!type] marker text is wrapped in a span
+//    (hidden by CSS unless the cursor is inside the block, Obsidian
+//    Live-Preview style) plus empty icon/default-title spans rendered via
+//    CSS. Verified against lute in node: plain span wrapping and empty
+//    spans do not affect VditorIRDOM2Md serialization, and
+//    SpinVditorIRDOM (Vditor's edit re-render) strips them cleanly.
 //  - Reading mode: transformCallouts() rewrites callout blocks to raw HTML
 //    (details/summary for foldable ones) before Vditor.preview renders the
 //    rest of the markdown inside them. This only affects the rendered view,
@@ -130,6 +134,33 @@ export function matchCalloutStart(line: string): CalloutStart | null {
   const m = CALLOUT_START_RE.exec(line);
   if (!m) return null;
   return { written: m[1], fold: (m[2] as "-" | "+" | undefined) ?? null, title: m[3].trim() };
+}
+
+export interface CalloutTitleLine extends CalloutStart {
+  /** Exact prefix of the line to hide in IR when the cursor is elsewhere:
+   *  leading spaces + [!type] + fold marker + spaces before the title. */
+  markerText: string;
+  /** Title to show when the marker is hidden (custom or default). */
+  displayTitle: string;
+}
+
+const CALLOUT_TITLE_LINE_RE = /^(\s*\[!([A-Za-z]+)\]([+-])?)([ \t]*)(.*)$/;
+
+/**
+ * Parse the first line of a callout as it appears in the IR DOM (no leading
+ * "> "). Returns null for non-callout lines.
+ */
+export function parseCalloutTitleLine(line: string): CalloutTitleLine | null {
+  const m = CALLOUT_TITLE_LINE_RE.exec(line);
+  if (!m) return null;
+  const title = m[5].trim();
+  return {
+    written: m[2],
+    fold: (m[3] as "-" | "+" | undefined) ?? null,
+    title,
+    markerText: m[1] + m[4],
+    displayTitle: title || defaultTitle(m[2]),
+  };
 }
 
 function escapeHtml(text: string): string {

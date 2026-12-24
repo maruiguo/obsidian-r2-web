@@ -4,7 +4,7 @@ import { registerSW } from "virtual:pwa-register";
 import { VaultRewriter, isImageName } from "./rewrite";
 import { icon, type IconName } from "./icons";
 import { countWords, parseHeadings, rankQuickSwitch, type Heading } from "./notes-utils";
-import { calloutDef, matchCalloutStart, transformCallouts } from "./callout";
+import { calloutDef, parseCalloutTitleLine, transformCallouts } from "./callout";
 import "./style.css";
 
 registerSW({ immediate: true });
@@ -450,37 +450,149 @@ const vditor = new Vditor(editorEl, {
 });
 
 /**
- * Cosmetic callout decoration in IR mode: tag blockquotes whose first line
- * is [!type] with a class + data attribute for CSS colouring. This only
- * touches element attributes — VditorIRDOM2Md ignores them, so getValue()
- * serialization is unchanged (verified against lute in node). The [!type]
- * marker stays visible/editable, like source.
+ * Callout decoration in IR mode, Obsidian Live-Preview style: when the
+ * cursor is outside a callout block, its title line shows icon + title only
+ * (the [!type] marker and fold sign are hidden); when the cursor enters the
+ * block, the marker reappears for editing.
+ *
+ * How: the marker text is wrapped in a span (CSS hides it unless the block
+ * has .vault-callout-active), plus empty icon / default-title / fold spans
+ * rendered purely by CSS. Verified against lute in node: plain span
+ * wrapping and empty spans do not change VditorIRDOM2Md output, and
+ * SpinVditorIRDOM (Vditor's re-render on edit) strips them cleanly, so
+ * getValue() round-trips byte-for-byte. While the cursor is inside a block
+ * we never restructure its DOM (only toggle a class), so the caret and
+ * Vditor's wbr-based cursor restoration are never disturbed; decoration
+ * spans are (re)applied once the cursor leaves.
  */
+function selectionInside(el: Element): boolean {
+  const sel = document.getSelection();
+  return !!sel && ((!!sel.anchorNode && el.contains(sel.anchorNode)) ||
+    (!!sel.focusNode && el.contains(sel.focusNode)));
+}
+
+function unwrapCalloutDecoration(firstP: Element): void {
+  firstP.querySelectorAll(
+    ":scope > .vault-callout-ir-icon, :scope > .vault-callout-default-title, :scope > .vault-callout-fold",
+  ).forEach((el) => el.remove());
+  const marker = firstP.querySelector(":scope > .vault-callout-marker");
+  if (marker) {
+    marker.replaceWith(...Array.from(marker.childNodes));
+    firstP.normalize();
+  }
+}
+
+function decorateCalloutQuote(quote: HTMLElement): void {
+  const firstP = quote.querySelector<HTMLElement>(":scope > p");
+  const firstLine = (firstP?.textContent ?? "").split("\n")[0];
+  const parsed = firstP ? parseCalloutTitleLine(firstLine) : null;
+  if (!firstP || !parsed) {
+    if (firstP) unwrapCalloutDecoration(firstP);
+    quote.classList.remove("vault-callout-ir", "vault-callout-active");
+    quote.removeAttribute("data-callout");
+    quote.removeAttribute("data-fold");
+    return;
+  }
+  quote.classList.add("vault-callout-ir");
+  quote.setAttribute("data-callout", calloutDef(parsed.written).type);
+  if (parsed.fold) quote.setAttribute("data-fold", parsed.fold);
+  else quote.removeAttribute("data-fold");
+
+  const active = selectionInside(quote);
+  quote.classList.toggle("vault-callout-active", active);
+  if (active) return; // never restructure DOM under the caret
+
+  const marker = firstP.querySelector<HTMLElement>(":scope > .vault-callout-marker");
+  const icon = firstP.querySelector(":scope > .vault-callout-ir-icon");
+  const defaultTitle = firstP.querySelector<HTMLElement>(":scope > .vault-callout-default-title");
+  const fold = firstP.querySelector(":scope > .vault-callout-fold");
+  const alreadyDecorated =
+    marker?.textContent === parsed.markerText &&
+    !!icon &&
+    (parsed.title ? !defaultTitle : defaultTitle?.dataset.title === parsed.displayTitle) &&
+    (parsed.fold ? !!fold : !fold);
+  if (alreadyDecorated) return;
+
+  unwrapCalloutDecoration(firstP);
+  // The marker must be at the very start of the first text node; if Vditor
+  // split it across nodes (unexpected), leave the line undecorated rather
+  // than risk mangling it.
+  const walker = document.createTreeWalker(firstP, NodeFilter.SHOW_TEXT);
+  const firstText = walker.nextNode() as Text | null;
+  if (!firstText || !firstText.data.startsWith(parsed.markerText)) return;
+  if (firstText.data.length > parsed.markerText.length) {
+    firstText.splitText(parsed.markerText.length);
+  }
+  const markerSpan = document.createElement("span");
+  markerSpan.className = "vault-callout-marker";
+  firstText.parentNode?.insertBefore(markerSpan, firstText);
+  markerSpan.appendChild(firstText);
+
+  const iconSpan = document.createElement("span");
+  iconSpan.className = "vault-callout-ir-icon";
+  iconSpan.setAttribute("contenteditable", "false");
+  iconSpan.setAttribute("aria-hidden", "true");
+  markerSpan.before(iconSpan);
+
+  let anchor: Element = markerSpan;
+  if (!parsed.title) {
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "vault-callout-default-title";
+    titleSpan.dataset.title = parsed.displayTitle;
+    titleSpan.setAttribute("contenteditable", "false");
+    titleSpan.setAttribute("aria-hidden", "true");
+    anchor.after(titleSpan);
+    anchor = titleSpan;
+  }
+  if (parsed.fold) {
+    const foldSpan = document.createElement("span");
+    foldSpan.className = "vault-callout-fold";
+    foldSpan.setAttribute("contenteditable", "false");
+    foldSpan.setAttribute("aria-hidden", "true");
+    anchor.after(foldSpan);
+  }
+}
+
+let decoratingCallouts = false;
 function decorateCallouts(): void {
+  if (decoratingCallouts) return;
   const ir = editorEl.querySelector(".vditor-ir");
   if (!ir) return;
-  ir.querySelectorAll("blockquote").forEach((quote) => {
-    const firstLine = (quote.textContent ?? "").split("\n")[0];
-    const start = matchCalloutStart(`> ${firstLine}`);
-    if (start) {
-      quote.classList.add("vault-callout-ir");
-      quote.setAttribute("data-callout", calloutDef(start.written).type);
-    } else if (quote.classList.contains("vault-callout-ir")) {
-      quote.classList.remove("vault-callout-ir");
-      quote.removeAttribute("data-callout");
-    }
-  });
+  decoratingCallouts = true;
+  calloutObserver.disconnect(); // our own DOM edits must not retrigger us
+  try {
+    ir.querySelectorAll<HTMLElement>("blockquote").forEach(decorateCalloutQuote);
+  } finally {
+    decoratingCallouts = false;
+    calloutObserver.observe(editorEl, { childList: true, subtree: true, characterData: true });
+  }
 }
 let decorateQueued = false;
-const calloutObserver = new MutationObserver(() => {
+function scheduleDecorateCallouts(): void {
   if (decorateQueued) return;
   decorateQueued = true;
   requestAnimationFrame(() => {
     decorateQueued = false;
     decorateCallouts();
   });
-});
+}
+const calloutObserver = new MutationObserver(scheduleDecorateCallouts);
 calloutObserver.observe(editorEl, { childList: true, subtree: true, characterData: true });
+// Cursor entering/leaving a callout toggles marker visibility; leaving also
+// (re)applies decoration spans that Vditor's edit re-render stripped.
+document.addEventListener("selectionchange", () => {
+  const ir = editorEl.querySelector(".vditor-ir");
+  if (!ir) return;
+  let needsDecorate = false;
+  ir.querySelectorAll<HTMLElement>("blockquote.vault-callout-ir").forEach((quote) => {
+    const active = selectionInside(quote);
+    if (quote.classList.contains("vault-callout-active") !== active) {
+      quote.classList.toggle("vault-callout-active", active);
+      if (!active) needsDecorate = true;
+    }
+  });
+  if (needsDecorate) scheduleDecorateCallouts();
+});
 
 function editorScrollEl(): HTMLElement | null {
   const tab = activeTab();

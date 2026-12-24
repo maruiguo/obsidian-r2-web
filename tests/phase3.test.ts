@@ -3,7 +3,7 @@
 // Run: npm run test:phase3   (node --experimental-strip-types)
 import { parseTags, expandNestedTag, isValidTag } from "../functions/_tags.ts";
 import { countWords, parseHeadings, fuzzyMatch, rankQuickSwitch } from "../src/notes-utils.ts";
-import { transformCallouts, calloutDef, defaultTitle } from "../src/callout.ts";
+import { transformCallouts, calloutDef, defaultTitle, parseCalloutTitleLine } from "../src/callout.ts";
 
 let failures = 0;
 function check(name: string, actual: unknown, expected: unknown): void {
@@ -126,6 +126,37 @@ check("callout 默认标题", defaultTitle("NOTE"), "Note");
 {
   const html = transformCallouts("> [!danger] <script>alert(1)</script>\n> 内容");
   check("标题 HTML 转义", html.includes("&lt;script&gt;"), true);
+}
+
+// IR title-line parsing: marker hidden when cursor is outside the block
+{
+  const p = parseCalloutTitleLine("[!note]测试");
+  check("IR 标题行自定义标题", p?.displayTitle, "测试");
+  check("IR 标题行隐藏标记含 !", p?.markerText, "[!note]");
+  check("IR 标题行无折叠", p?.fold, null);
+}
+{
+  const p = parseCalloutTitleLine("[!warning]- 折叠标题");
+  check("IR 折叠标记一并隐藏", p?.markerText, "[!warning]- ");
+  check("IR 折叠标题显示", p?.displayTitle, "折叠标题");
+  check("IR 折叠方向", p?.fold, "-");
+}
+{
+  const p = parseCalloutTitleLine("[!tip]+");
+  check("IR 无标题用默认标题", p?.displayTitle, "Tip");
+  check("IR 无标题标记全隐藏", p?.markerText, "[!tip]+");
+}
+{
+  const p = parseCalloutTitleLine("[!ABSTRACT]  ");
+  check("IR 大小写默认标题", p?.displayTitle, "Abstract");
+  check("IR 尾随空格随标记隐藏", p?.markerText, "[!ABSTRACT]  ");
+}
+check("IR 普通行不解析", parseCalloutTitleLine("普通引用第一行"), null);
+check("IR 链接行不解析", parseCalloutTitleLine("[链接](https://example.com)"), null);
+{
+  const p = parseCalloutTitleLine("[!summary] 摘要");
+  check("IR 别名类型解析", calloutDef(p?.written ?? "").type, "abstract");
+  check("IR 别名自定义标题", p?.displayTitle, "摘要");
 }
 
 console.log(failures ? `\n${failures} 项失败` : "\n全部通过");

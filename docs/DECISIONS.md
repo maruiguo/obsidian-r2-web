@@ -120,8 +120,20 @@ Vditor/Lute 原生支持 callout（`preview.markdown.callout` 默认开，任意
 
 用户只要在含 callout 的笔记里改任何一处并保存，原文就会被这样改写。
 故编辑器里关掉 Lute callout（`callout: false`），实测此时 IR 往返
-逐字一致；IR 内只做 DOM 装饰（给 blockquote 加 class/data 属性做
-配色与首行加粗，实测不影响序列化），`[!type]` 标记保持可见可编辑。
+逐字一致；IR 内只做 DOM 装饰。初版只给 blockquote 加 class/data
+属性做配色与首行加粗、标记保持可见，用户反馈标题行 `[!note]测试`
+不好看，要求隐藏 `!`。改版为 Obsidian Live Preview 式：光标不在
+块内时标题行只显示图标 + 标题（无自定义标题显示默认标题、折叠
+标记显示小箭头），光标进入块内标记恢复显示。实现是把标记文本
+包进 span 用 CSS 隐藏、另插入空的图标/默认标题/折叠 span 用 CSS
+渲染（图标为 mask data-URI，按类型含别名与未知类型兜底）。安全性
+在 node 里用 lute 实测：span 包裹与空 span 都不改变
+`VditorIRDOM2Md` 输出，`SpinVditorIRDOM`（Vditor 编辑时整块重
+渲染）会干净剥掉这些 span，自定义标题/折叠/无标题/别名/未知类型
+7 种形态往返逐字一致。光标在块内时绝不重构该块 DOM（只切
+class），避免打扰光标与 Vditor 的 wbr 光标恢复；装饰在光标移出
+后由 selectionchange + MutationObserver（装饰时断开观察防自触发）
+重新应用。
 完整 Obsidian 渲染（13 种类型+别名配色/图标/自定义标题/折叠 details）
 放在阅读模式：`src/callout.ts` 把 callout 块转换成 raw HTML 后再交给
 `Vditor.preview` 渲染内部 Markdown（sanitize 开启下 class/data/内嵌
