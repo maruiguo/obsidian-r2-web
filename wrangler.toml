@@ -1,10 +1,9 @@
+# 本文件仅供本地开发（wrangler pages dev）使用。
+# 不要在这里添加 pages_build_output_dir、[vars] 或 [[r2_buckets]]：
+# 一旦添加，Cloudflare Pages 会把本文件当作生产配置的唯一事实来源，
+# 控制台里的绑定和文本变量会被锁定无法编辑，部署也会按文件里的值走。
+# 生产/预览的 R2 绑定（VAULT_BUCKET）和环境变量（VAULT_PREFIX、
+# ACCESS_TEAM_DOMAIN、ACCESS_AUD）一律在 Pages 项目设置里手动配置，
+# 步骤见 README「部署」一节。
 name = "obsidian-r2-web"
-pages_build_output_dir = "dist"
 compatibility_date = "2025-01-01"
-
-[vars]
-VAULT_PREFIX = ""
-
-[[r2_buckets]]
-binding = "VAULT_BUCKET"
-bucket_name = "your-vault-bucket"

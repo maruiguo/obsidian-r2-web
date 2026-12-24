@@ -55,9 +55,8 @@ npx wrangler pages dev dist --r2 VAULT_BUCKET
 ```
 
 - `--r2 VAULT_BUCKET` 让本地模拟一个名为 VAULT_BUCKET 的 R2 桶（数据存在
-  `.wrangler/state/`，不连真实桶）。也可以不带这个参数，wrangler 会按
-  `wrangler.toml` 里的 `[[r2_buckets]]` 在本地模拟同名绑定——注意 toml 里的
-  `bucket_name` 是占位符，本地模拟不校验它真的存在。
+  `.wrangler/state/`，不连真实桶），这个参数不能省：`wrangler.toml` 里故意
+  不写绑定（原因见文件内注释），本地绑定全靠这个参数注入。
 - 本地桶一开始是空的，可在界面里新建笔记验证读写；或用
   `npx wrangler r2 object put <桶名>/<key> --file=<本地文件> --local` 预置文件
   （桶名需与本地模拟的绑定对应）。
@@ -67,6 +66,12 @@ npx wrangler pages dev dist --r2 VAULT_BUCKET
 
 部署由仓库所有者本人在 Cloudflare 控制台手动完成。按顺序点，不要跳步——
 尤其第 4、5 步的鉴权没配齐之前接口会故意返回 503（fail-closed），这是预期行为。
+
+配置方式说明：R2 绑定和环境变量全部在 Pages 控制台里管理，仓库里的
+`wrangler.toml` 只供本地开发。不要往 `wrangler.toml` 里添加
+`pages_build_output_dir`、`[vars]` 或 `[[r2_buckets]]`——Pages 一旦发现这些，
+就会把该文件当作生产配置的唯一事实来源，控制台里的绑定和文本变量会被锁定
+无法修改，部署也会按文件里的值执行（例如桶名写错就直接部署失败）。
 
 ### 1. 前置确认：账号、桶名、VAULT_PREFIX
 
@@ -167,6 +172,7 @@ Production 和 Preview 两个环境**分别**添加：
 
 | 现象 | 原因与处理 |
 |---|---|
+| 部署报错 `R2 bucket '...' not found`，且设置里绑定/文本变量改不了 | `wrangler.toml` 里写了 `pages_build_output_dir`、`[vars]` 或 `[[r2_buckets]]`，Pages 把它当生产配置来源并锁定了控制台。删掉这三类内容（只保留 `name`、`compatibility_date` 供本地开发），推送后重新部署，再按第 3、4 步在控制台配置。 |
 | 接口 503「鉴权未配置」 | `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` 没配齐，或配了没重新部署。这是 fail-closed 的预期行为，不是故障。按第 4 步补齐两个环境并重新部署。 |
 | 接口 401「JWT 校验失败」 | 已登录 Access 但校验不过：核对 `ACCESS_AUD` 是否为当前应用 Overview 里的 AUD Tag、`ACCESS_TEAM_DOMAIN` 是否与团队域一致（不要带 `https://`，也不要填 Pages 域名）。改完重新部署。 |
 | 登录后文件树为空 | 多半是 `VAULT_PREFIX` 不对（填了不存在的前缀，或该填空却填了目录名）。回 R2 桶里按第 1 步重新确认，改完重新部署。 |
