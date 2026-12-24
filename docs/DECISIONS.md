@@ -104,3 +104,63 @@ Markdown 相对路径引用而非 `![[ ]]`：相对引用在 Obsidian、GitHub�
 Markdown 阅读器里都能显示，迁移性最好。路径按当前笔记目录计算 `../`
 层级，中文保留原样、只编码空格等破坏链接语法的字符。编辑器内显示仍走
 `/api/asset` 改写，保存还原相对引用，往返由单元测试覆盖。
+
+## 三期决策（2026-12-24）
+
+### Callout 实现取舍（原文无损优先）
+
+Vditor/Lute 原生支持 callout（`preview.markdown.callout` 默认开，任意
+`[!type]` 都认），但在 node 里用 lute 实测 IR 往返
+（`Md2VditorIRDOM` → `VditorIRDOM2Md`）发现它不保真：
+
+- `> [!note] 标题\n> 内容` → 多插入一行 `>` 空行；
+- `> [!abstract]\n> 内容` → 变成 `> [!abstract] abstract`（默认标题被写回）；
+- `> [!warning]- 折叠` → 变成 `> [!warning] - 折叠`（折叠标记被破坏，
+  同步回 Obsidian 后不再可折叠）。
+
+用户只要在含 callout 的笔记里改任何一处并保存，原文就会被这样改写。
+故编辑器里关掉 Lute callout（`callout: false`），实测此时 IR 往返
+逐字一致；IR 内只做 DOM 装饰（给 blockquote 加 class/data 属性做
+配色与首行加粗，实测不影响序列化），`[!type]` 标记保持可见可编辑。
+完整 Obsidian 渲染（13 种类型+别名配色/图标/自定义标题/折叠 details）
+放在阅读模式：`src/callout.ts` 把 callout 块转换成 raw HTML 后再交给
+`Vditor.preview` 渲染内部 Markdown（sanitize 开启下 class/data/内嵌
+Markdown 都保留，已用 lute 实测）。转换只影响渲染视图，永不写回文件；
+含 callout 笔记「打开不编辑直接保存不变」由上述往返实测 + 脏检查
+（内容未变不发保存请求）双重保证。
+
+### 图标构建时生成
+
+推送通道只能传 UTF-8 文本，二进制 PNG 无法入仓。`scripts/generate-icons.mjs`
+用纯 JS 程序化绘制 icon.svg 同款宝石（4 倍超采样多边形 + 渐变背景）并
+手写 PNG 编码（node:zlib deflate + CRC32），零新依赖；Vite 插件在
+generateBundle 时把 192/512/maskable-512/apple-touch-180 四个 PNG
+emit 进 dist，manifest 与 apple-touch-icon 引用之。代价是每次构建多
+约 6 秒绘制时间，可接受。
+
+### 标签扫描与解析
+
+与全文搜索共用 `scanNotes`（`functions/_shared.ts`）：分页 list +
+并发 8 逐个读、1MB 跳过计数。标签解析是纯函数（`functions/_tags.ts`，
+单测覆盖）：frontmatter tags/tag 三种写法、正文 #标签按 Obsidian
+规则（须含非数字字符、嵌套计入父级、大小写不敏感去重），标题行/
+代码块/行内代码/URL/双链锚点/链接目标全部排除。不做增量索引，
+打开标签页签时扫一次、手动刷新，成本与全文搜索同级并在 README 写明。
+
+### 大纲定位与阅读模式
+
+大纲从 Markdown 源码解析 ATX 标题（忽略代码块/frontmatter），定位靠
+「第 N 个标题 ↔ 渲染 DOM 里第 N 个 h1-h6」对应（IR 与阅读模式同理），
+源码模式按行号定位 textarea 光标与滚动。不用 Vditor 自带 outline
+（它绑定预览区且样式/行为不可控）。阅读模式复用 `Vditor.preview`
+自托管渲染（图片/双链改写形式与编辑器一致，点击行为一致，Mermaid/
+高亮/表格/任务列表原生支持），只做视图切换不碰编辑器状态，切标签
+保持阅读模式并重渲染。
+
+### 回收站的定位
+
+`.trash/` 在 Obsidian 不显示、Remotely Save 默认不同步点文件夹，
+所以回收站是纯网页端安全网：只管理网页端软删的内容，恢复/彻底删除/
+清空都在 R2 内完成，不与桌面端发生关系。恢复目标被占用时 409 拒绝
+（不自动加后缀，避免用户找不到恢复的文件），界面提示先处理。
+删除向桌面端的传播行为仍待用户用测试笔记实测，与回收站无关。

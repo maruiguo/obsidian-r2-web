@@ -17,8 +17,10 @@
     "dev": "vite",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.functions.json",
-    "test:rewrite": "node --experimental-strip-types tests/rewrite.test.ts"
+    "test:rewrite": "node --experimental-strip-types tests/rewrite.test.ts",
+    "test:phase3": "node --experimental-strip-types tests/phase3.test.ts",
+    "test": "npm run test:rewrite && npm run test:phase3"
   },
   "type": "module",
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

@@ -9,9 +9,11 @@ import {
   type Env,
 } from "../_shared";
 
-// POST /api/fs { action: "mkdir" | "rename" | "delete" | "purge", path, to? }
-// delete = soft delete into .trash/ (keeps original relative path).
-// purge  = permanent delete, only inside .trash/.
+// POST /api/fs { action, path, to? }
+// delete      = soft delete into .trash/ (keeps original relative path).
+// restore     = move .trash/<原路径> back to <原路径> (409 if occupied).
+// purge       = permanent delete, only inside .trash/.
+// empty-trash = purge everything under .trash/ (reports failures).
 
 interface FsBody {
   action?: unknown;
@@ -84,6 +86,31 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     return err("请求体不是合法 JSON", 400);
   }
   const action = body.action;
+
+  if (action === "empty-trash") {
+    const objects = (await listAll(env, ".trash")).filter((o) =>
+      o.rel.startsWith(".trash/"),
+    );
+    const failed: { path: string; error: string }[] = [];
+    let deleted = 0;
+    // Delete in chunks so one failure doesn't abort the rest.
+    for (let i = 0; i < objects.length; i += 100) {
+      const chunk = objects.slice(i, i + 100);
+      try {
+        await env.VAULT_BUCKET.delete(chunk.map((o) => o.key));
+        deleted += chunk.length;
+      } catch (e) {
+        for (const obj of chunk) {
+          failed.push({
+            path: obj.rel,
+            error: e instanceof Error ? e.message : String(e),
+          });
+        }
+      }
+    }
+    return json({ ok: failed.length === 0, deleted, failed });
+  }
+
   const path = validatePath(body.path);
   if (!path) return err("路径不合法", 400);
 
@@ -115,6 +142,19 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     const failure = await move(env, path, dest);
     if (failure) return failure;
     return json({ ok: true, trashedTo: dest });
+  }
+
+  if (action === "restore") {
+    if (!path.startsWith(".trash/")) return err("restore 只允许恢复 .trash/ 内的对象", 400);
+    const dest = path.slice(".trash/".length);
+    if (!dest || isHiddenPath(dest)) return err("恢复目标路径不合法", 400);
+    if (!(await exists(env, path))) return err("回收站中不存在该文件", 404);
+    if (await exists(env, dest)) {
+      return err(`原路径「${dest}」已有文件，请先处理后再恢复`, 409);
+    }
+    const failure = await move(env, path, dest);
+    if (failure) return failure;
+    return json({ ok: true, path: dest });
   }
 
   if (action === "purge") {

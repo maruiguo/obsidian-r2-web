@@ -45,8 +45,42 @@ Cloudflare R2 桶（Remotely Save 同步的 Obsidian 仓库，VAULT_PREFIX 为�
   大小写不敏感子串匹配（不支持正则），结果带行号与高亮片段，点击打开。
   成本说明：每次搜索约等于全仓库笔记数次 R2 读操作（单文件超 1MB 跳过，
   结果上限 50 篇、每篇 5 条片段），个人库可接受；搜得越频繁 R2 读次数越多。
-- 快捷键：Ctrl/Cmd+S 保存；Ctrl+Shift+F 全文搜索；Alt+1~9 切标签；
-  Ctrl+PageUp/PageDown 前后切标签（Ctrl+Tab 被浏览器占用，故不用）。
+- 大纲面板：顶栏列表图标开关（默认隐藏），右侧列出当前笔记标题层级，
+  点击滚动定位（渲染/源码/阅读模式都可）；移动端为右侧抽屉。只认 ATX
+  标题（`#`~`######`），代码块与 frontmatter 内的 `#` 不算。
+- 快速切换：Ctrl+K（Mac Cmd+K）弹窗模糊搜文件名，上下键选择、回车在
+  当前标签打开、Ctrl+回车新标签打开、Esc 关闭；空输入时先列已打开标签、
+  再按最近修改排序。
+- 标签面板：侧栏「标签」页签，服务端扫描解析正文 `#标签`（嵌套 `#a/b`
+  计入父级，纯数字 `#123` 不算，代码块/标题/URL 里的 `#` 排除）与
+  frontmatter 的 `tags`/`tag`（内联列表、块列表、单值都支持）。点标签
+  展开笔记列表，点笔记打开。扫描成本与全文搜索同级（每次刷新读一遍
+  全部笔记），打开页签时自动扫一次，之后手动点刷新。
+- Callout：Obsidian 的 `> [!note]` 等 13 种类型及别名（summary/tldr、
+  hint/important、check/done、help/faq、caution/attention、fail/missing、
+  error、cite）、自定义标题、折叠标记 `[!type]-`/`+`。阅读模式完整渲染
+  （Obsidian 配色 + 图标，折叠的用 details 收起）；编辑（IR）模式做安全
+  装饰（彩色底 + 首行加粗，`[!type]` 标记保持可见可编辑），原因是
+  Vditor/Lute 原生 callout 序列化会改坏原文（见 DECISIONS），关掉后
+  打开不编辑直接保存内容逐字不变。标题里的 Markdown 语法在阅读模式
+  按纯文本显示。
+- 字数统计 + 阅读模式：顶栏显示当前笔记字数与预计阅读时长（中文按字、
+  英文按词，不含 frontmatter 与代码块；中文 400 字/分钟、英文 200 词/
+  分钟估算）。顶栏书本图标进入阅读模式：隐藏侧栏与编辑控件，居中限宽
+  渲染正文（图片、双链可点、Mermaid、Callout、代码高亮、表格、任务
+  列表都支持），Esc 或再点按钮退出；阅读中切标签保持阅读模式。
+- 回收站：侧栏「回收站」页签，管理网页端软删除到 `.trash/` 的内容：
+  恢复到原路径（原路径已有文件时拒绝并提示，恢复成功自动打开）、彻底
+  删除单项、清空回收站（二次确认）。注意 `.trash/` 在 Obsidian 里不
+  显示、Remotely Save 默认不同步点文件夹，所以回收站只是网页端安全网，
+  只装网页端删除的内容，不会同步到桌面；桌面端删除的文件也不会出现
+  在这里。删除向桌面端的传播仍待实测（见验证清单）。
+- PWA 图标：192/512 PNG + maskable + Apple touch icon，构建时由
+  `scripts/generate-icons.mjs` 程序化生成（推送通道只能传文本文件，
+  二进制 PNG 无法入仓），与 `public/icon.svg` 同款宝石图形。
+- 快捷键：Ctrl/Cmd+S 保存；Ctrl+K 快速切换；Ctrl+Shift+F 全文搜索；
+  Alt+1~9 切标签；Ctrl+PageUp/PageDown 前后切标签（Ctrl+Tab 被浏览器
+  占用，故不用）；阅读模式 Esc 退出。
 
 | 接口 | 说明 |
 |---|---|
@@ -57,6 +91,9 @@ Cloudflare R2 桶（Remotely Save 同步的 Obsidian 仓库，VAULT_PREFIX 为�
 | `GET /api/asset?path=` | 附件流式代理，支持 Range |
 | `POST /api/upload` | 图片上传到 `assets/`（multipart，20MB 上限，同名不覆盖） |
 | `GET /api/search?q=` | 全文搜索（服务端扫描，子串匹配，返回行号与片段） |
+| `GET /api/tags` | 标签索引（服务端扫描，正文 + frontmatter，嵌套计入父级） |
+| `GET /api/trash` | 回收站列表（`.trash/` 下对象，原路径/大小/删除时间） |
+| `POST /api/fs` 追加动作 | `restore` 恢复回收站文件（目标占用 409）；`empty-trash` 清空回收站（报告失败清单） |
 
 关键决策与理由见 [docs/DECISIONS.md](docs/DECISIONS.md)。
 
@@ -66,7 +103,7 @@ Cloudflare R2 桶（Remotely Save 同步的 Obsidian 仓库，VAULT_PREFIX 为�
 npm install
 npm run build        # 类型检查（前端 + Functions）+ 构建到 dist/
 npm run typecheck    # 只做类型检查
-npm run test:rewrite # 图片/双链改写往返单元验证
+npm run test         # 全部单元验证（改写往返 + 标签/字数/大纲/模糊/Callout）
 ```
 
 只调前端界面（不连后端）：`npm run dev`。
@@ -223,8 +260,11 @@ Production 和 Preview 两个环境**分别**添加：
   源码（SV）模式改动最少。
 - **附件除图片外只读**：非 md 文件在树中灰色显示，点击新标签打开；
   上传只支持图片且统一进 `assets/`，不支持选目录或上传其他文件类型。
-- **PWA 图标**：目前只有 SVG 图标（`public/icon.svg`），部分平台安装图标可能
-  不理想，可后补 192/512 PNG 并在 `vite.config.ts` 的 manifest 里登记。
+- **Callout 编辑模式是装饰而非完整渲染**：IR 里 `[!type]` 标记可见、
+  折叠不生效，完整效果在阅读模式。换来的是原文往返逐字无损（Lute 原生
+  callout 会插入空行、重复默认标题、破坏折叠标记，实测后弃用）。
+- **大纲只认 ATX 标题**：Setext 标题（下划线式）不进大纲；双链标题锚点
+  仍只打开文件不定位（大纲面板可手动定位）。
 - **仓库明文**：前提是 Remotely Save 未开加密同步。若将来开启加密，本应用
   读到的是密文，需要另行改造。
 - **并发**：单人使用假设。网页端与桌面端同时编辑同一笔记靠 ETag 冲突提示

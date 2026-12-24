@@ -104,6 +104,60 @@ export async function listAll(env: Env, relPrefix: string): Promise<ListedObject
   return out;
 }
 
+export interface ScanStats {
+  scanned: number;
+  skippedLarge: number;
+  totalFiles: number;
+}
+
+/**
+ * Scan every text note in the vault (concurrency-limited), invoking
+ * `visit(path, text)` for each. Returning false from visit stops the scan
+ * early (used by search truncation). Notes over 1MB are skipped and counted.
+ * Cost: roughly one R2 read per note — shared by /api/search and /api/tags.
+ */
+export async function scanNotes(
+  env: Env,
+  visit: (path: string, text: string) => boolean,
+): Promise<ScanStats> {
+  const MAX_FILE_BYTES = 1024 * 1024;
+  const CONCURRENCY = 8;
+  const objects = await listAll(env, "");
+  const candidates = objects
+    .filter((o) => !o.rel.endsWith("/") && !isHiddenPath(o.rel) && isTextPath(o.rel))
+    .sort((a, b) => a.rel.localeCompare(b.rel, "zh-Hans-CN"));
+  let scanned = 0;
+  let skippedLarge = 0;
+  let next = 0;
+  let stopped = false;
+
+  async function worker(): Promise<void> {
+    for (;;) {
+      if (stopped) return;
+      const index = next++;
+      if (index >= candidates.length) return;
+      const candidate = candidates[index];
+      if (candidate.size > MAX_FILE_BYTES) {
+        skippedLarge++;
+        continue;
+      }
+      let text: string;
+      try {
+        const obj = await env.VAULT_BUCKET.get(candidate.key);
+        if (!obj) continue;
+        text = await obj.text();
+      } catch {
+        continue;
+      }
+      scanned++;
+      if (!visit(candidate.rel, text)) stopped = true;
+    }
+  }
+
+  await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+  return { scanned, skippedLarge, totalFiles: candidates.length };
+}
+
 export interface MoveReport {
   completed: string[];
   failed: { path: string; error: string }[];
