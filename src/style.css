@@ -220,6 +220,8 @@ button:focus-visible, input:focus-visible {
   cursor: pointer;
   white-space: nowrap;
   user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
   font-size: 14px;
   transition: background 0.1s ease;
 }
@@ -240,8 +242,24 @@ button:focus-visible, input:focus-visible {
 .tree-row .node-icon { display: inline-flex; color: var(--text-muted); }
 .tree-row.active .node-icon { color: var(--accent); }
 .tree-row.non-md .label { color: var(--text-muted); }
-.tree-row .row-actions { display: none; gap: 1px; }
-.tree-row:hover .row-actions { display: flex; }
+/* Row actions reserve their space and fade in on hover. They must NOT use
+   display:none -> flex on hover: on touch browsers the first tap then only
+   triggers the hover reveal (layout change) and a second tap is needed to
+   actually open the note. */
+.tree-row .row-actions {
+  display: flex;
+  gap: 1px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s ease;
+}
+@media (hover: hover) {
+  .tree-row:hover .row-actions { opacity: 1; pointer-events: auto; }
+}
+@media (hover: none) {
+  /* Touch: no hover to reveal them, keep rename/delete reachable but faint. */
+  .tree-row .row-actions { opacity: 0.45; pointer-events: auto; }
+}
 .tree-row .row-actions .icon-btn { padding: 3px; }
 .tree-children {
   margin-left: 15px;
